@@ -1,66 +1,98 @@
-## THIS IS A PROOF OF CONCEPT PROJECT TO LEARN RUST
+# MediaBlocker
 
-The code is probably shocking, and non-standard for a production grade codebase.
-I do not intend for this to work on a machine other than mine, so I cannot provide any guarantee on the safety,
-security, reliability or compatability that the code works on your machine as expected and does not break anything
-if downloaded and executed.
+A Linux system tray app, written in Rust, that stops the PC from going to sleep while media is playing.
 
-# System Requirements
+![KDE Power Management showing sleep and screen locking blocked because media is playing](public/images/app_blocking_screensaver.png)
 
-APP may require Arch based OS and KDE Plasma desktop environment, however this is unverified.
+> A personal tool built to learn Rust, tested only on my setup (EndeavourOS with KDE Plasma).
 
-# Design Goal
+## The problem
 
-When actively playing a video or listening to music in the background as my computer's only task,
-I noticed that my screen should go dark and eventually go into sleep mode.
-I was able to determine that some applications like games would block the screen from sleeping inside KDE's power
-management.
+My PC went to sleep while media was playing. After switching from Windows to Linux, I noticed that some applications,
+such as games, told KDE's power management not to sleep:
 
-![game_blocking_screensaver.png](public/images/game_blocking_screensaver.png)
+![KDE Power Management showing a game blocking sleep and screen locking](public/images/game_blocking_screensaver.png)
 
-However, applications like spotify, VLC and YouTube tabs were not blocking my computer from automatically sleeping.
-How weird, yet interesting!
+Spotify, VLC and YouTube tabs did not, so the screen went dark and the PC eventually slept while they were playing.
+MediaBlocker makes that request on their behalf.
 
-This discovery lead to the decision to both, learn how to code in rust for the first time, and to design a solution that
-blocks the screen when any media is playing. The decision was motivated by my recent switch from Windows to Linux (
-Endeavour OS + KDE Plasma).
-Surely I should be able to implement something that does this right?
+## How it works
 
-![app_blocking_screensaver.png](public/images/app_blocking_screensaver.png)
+MediaBlocker talks to the desktop over the D-Bus session bus:
 
-Turns out the answer is a resounding YES!!!
+1. It finds media players by looking for bus names that start with `org.mpris.MediaPlayer2`
+   ([MPRIS](https://specifications.freedesktop.org/mpris-spec/latest/)).
+2. It listens for `NameOwnerChanged` signals to notice players appearing and disappearing, and for each player's
+   `PropertiesChanged` signals to notice playback changes. It reacts to these signals instead of polling.
+3. After a change, it reads each player's `PlaybackStatus`.
+4. If any player is playing, it calls `Inhibit` on `org.freedesktop.ScreenSaver`. When none is, it calls `UnInhibit`.
 
-# High Level Overview
+The D-Bus monitoring runs on a background thread, with one async task watching the list of players and another watching
+playback. The tray menu runs on the main thread, and they communicate over channels.
 
-1. Registers a listener and waits for a signal/interrupt on any added/removed media players (e.g. Spotify, Chrome, VLC)
-2. Registers a listener for each of the media players and waits for a signal/interrupt on any changes in their playback
-   status (Playing, Paused,
-   Stopped)
-3. If any media player is current playing, then block the screensaver from sleeping the PC
-4. Otherwise, allow the screensaver to auto-sleep the PC
+| Path                                  | Responsibility                                    |
+|---------------------------------------|---------------------------------------------------|
+| `src/main.rs`                         | Start-up, logging, tray icon and UI event loop    |
+| `src/app/application.rs`              | Shared state and start-up of the monitor tasks    |
+| `src/app/monitor/media_monitor.rs`    | Detects players being added or removed            |
+| `src/app/monitor/playback_monitor.rs` | Reacts to player, playback and tray events        |
+| `src/app/media_player.rs`             | D-Bus queries against media players               |
+| `src/app/screensaver.rs`              | Inhibit and uninhibit state                       |
+| `src/ui/system_tray.rs`               | Builder for the tray menu                         |
 
-# System Tray Icon Colours
+## Tray icon and menu
 
-The system tray allows for understanding the status of the blocker at a glance
+| Icon                                                                     | Meaning                                  |
+|--------------------------------------------------------------------------|------------------------------------------|
+| <img src="public/tray_icons/active.png" alt="green cup" width="48">      | Green: media is playing, sleep is blocked |
+| <img src="public/tray_icons/inactive.png" alt="orange cup" width="48">   | Orange: idle, the PC can sleep as normal |
+| <img src="public/tray_icons/blocked.png" alt="red cup" width="48">       | Red: the blocker is switched off         |
 
-### RED
+The menu has a **Blocker Enabled** checkbox and **Quit**. It also lists **Open Logs**, which is not implemented yet.
 
-Application has been manually blocked by the user via the System Tray menu toggle
+## Requirements
 
-<img src="public/tray_icons/blocked.png" alt="blocked.png" style="width: 64px;">
+- Linux with a D-Bus session, a system tray and a service providing `org.freedesktop.ScreenSaver`. Only KDE Plasma has
+  been tested.
+- A Rust toolchain that supports the 2024 edition (1.85 or newer).
+- GTK 3, libxdo and an AppIndicator library. On Arch-based systems:
 
-### ORANGE
+  ```sh
+  sudo pacman -S --needed base-devel pkgconf rustup gtk3 xdotool libayatana-appindicator
+  rustup default stable
+  ```
 
-Application is currently idle and not blocking the screensaver from auto-sleeping the PC
+## Build and run
 
-<img src="public/tray_icons/inactive.png" alt="inactive.png" style="width: 64px;">
+```sh
+git clone https://github.com/Ethan-Dankiw/MediaBlocker.git
+cd MediaBlocker
+make
+```
 
-### GREEN
+`make` builds a release binary and runs it. The steps can also be run separately:
 
-Application is currently active and blocking the screensaver from sleeping the PC
+| Command              | What it does                                                        |
+|----------------------|---------------------------------------------------------------------|
+| `make build-release` | Builds `target/release/MediaBlocker`                                |
+| `make run`           | Runs the built binary                                               |
+| `make clean`         | Removes build output                                                |
+| `make flamegraph`    | Profiles the app (needs `cargo-flamegraph` and `perf` to be set up) |
 
-<img src="public/tray_icons/active.png" alt="active.png" style="width: 64px;">
+The binary loads its tray icons from the source directory it was built in, so keep the repository where it is after
+building.
 
-# Reference Images
+Warnings and errors are written to `~/.local/share/mediablocker/media_blocker.log`, which is overwritten on each start.
 
-- Coffee Cup: https://github.com/Iconscout/unicons/blob/master/svg/line/coffee.svg
+## What I learned
+
+This was my first Rust project, and it taught me how to work with D-Bus and the system tray.
+
+- **D-Bus:** finding media players through their MPRIS bus names, reacting to signals instead of polling, and calling
+  `org.freedesktop.ScreenSaver` to block and unblock sleep.
+- **System tray:** building the menu, handling its clicks in an event loop, and updating the icon when a background
+  thread reports a change.
+
+## Credits
+
+- Coffee cup icon: [Unicons](https://github.com/Iconscout/unicons/blob/master/svg/line/coffee.svg)
